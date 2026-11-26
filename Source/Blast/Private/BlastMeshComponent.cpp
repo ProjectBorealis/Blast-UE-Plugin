@@ -87,8 +87,8 @@ UBlastMeshComponent::UBlastMeshComponent(const FObjectInitializer& ObjectInitial
 	// Save some performance by disabling that
 	bPerBoneMotionBlur = false;
 
-	// Use URO
-	bEnableUpdateRateOptimizations = true;
+	// Disable URO so physics-driven chunk bone transforms never skip frames while moving/rotating
+	bEnableUpdateRateOptimizations = false;
 
 	bWantsInitializeComponent = true;
 
@@ -475,6 +475,29 @@ bool UBlastMeshComponent::MoveComponentImpl(const FVector& Delta, const FQuat& N
 void UBlastMeshComponent::TickComponent(float DeltaTime, enum ELevelTick TickType,
                                         FActorComponentTickFunction* ThisTickFunction)
 {
+	// Sync ComponentToWorld to the root physics body using full FQuat precision BEFORE Super::TickComponent refreshes bone transforms,
+	// so SyncChunksAndBodies() computes chunk component-space transforms (BodyCST) relative to the current frame's
+	// ComponentToWorld without UPrimitiveComponent::SyncComponentToRBPhysics()'s lossy FQuat->FRotator->FQuat conversion.
+	if (!bHasBeenFractured && IsRegistered() && IsSimulatingPhysics() && RigidBodyIsAwake())
+	{
+		AActor* Owner = GetOwner();
+		if (!Owner || (IsValid(Owner) && Owner->CheckStillInWorld()))
+		{
+			if (FBodyInstance* UseBI = GetBodyInstance())
+			{
+				if (UseBI->IsValidBodyInstance())
+				{
+					const FTransform NewTransform = GetComponentTransformFromBodyInstance(UseBI);
+					if (!NewTransform.EqualsNoScale(GetComponentTransform(), 1e-6f))
+					{
+						const FVector MoveBy = NewTransform.GetLocation() - GetComponentTransform().GetLocation();
+						MoveComponent(MoveBy, NewTransform.GetRotation(), false, nullptr, MOVECOMP_SkipPhysicsMove);
+					}
+				}
+			}
+		}
+	}
+
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
 #if WITH_EDITOR
@@ -530,11 +553,6 @@ void UBlastMeshComponent::TickComponent(float DeltaTime, enum ELevelTick TickTyp
 			MarkRenderDynamicDataDirty();
 		}
 #endif
-	}
-
-	if (IsRegistered() && IsSimulatingPhysics() && RigidBodyIsAwake())
-	{
-		SyncComponentToRBPhysics();
 	}
 }
 
@@ -973,6 +991,7 @@ bool UBlastMeshComponent::SyncChunksAndBodies()
 	else
 	{
 		FScopedSceneLock_Chaos Lock(GetWorld()->GetPhysicsScene(), EPhysicsInterfaceScopedLockType::Read);
+		const FTransform& ComponentWT = GetComponentTransform();
 		for (int32 ActorIndex = BlastActorsBeginLive; ActorIndex < BlastActorsEndLive; ActorIndex++)
 		{
 			FActorData& ActorData = BlastActors[ActorIndex];
@@ -987,11 +1006,11 @@ bool UBlastMeshComponent::SyncChunksAndBodies()
 
 			UpdateDebris(ActorIndex, BodyWT, &Lock);
 
-			if (!ActorData.PreviousBodyWorldTransform || !BodyWT.Equals(ActorData.PreviousBodyWorldTransform.GetValue()))
+			if (!ActorData.PreviousBodyWorldTransform || !BodyWT.Equals(ActorData.PreviousBodyWorldTransform.GetValue(), 1e-6f))
 			{
 				bAnyBodiesChanged = true;
 				ActorData.PreviousBodyWorldTransform = BodyWT;
-				FTransform BodyCST = BodyWT.GetRelativeTransform(GetComponentTransform());
+				const FTransform BodyCST = BodyWT.GetRelativeTransform(ComponentWT);
 
 				for (const FActorChunkData& ChunkData : ActorData.Chunks)
 				{
@@ -1389,6 +1408,14 @@ void UBlastMeshComponent::OnUpdateTransform(EUpdateTransformFlags UpdateTransfor
 		{
 			SetModifiedAsset(nullptr);
 			MarkDirtyOwningSuppportStructure();
+		}
+	}
+
+	for (int32 ActorIndex = BlastActorsBeginLive; ActorIndex < BlastActorsEndLive; ActorIndex++)
+	{
+		if (BlastActors.IsValidIndex(ActorIndex))
+		{
+			BlastActors[ActorIndex].PreviousBodyWorldTransform.Reset();
 		}
 	}
 
@@ -2668,8 +2695,16 @@ void UBlastMeshComponent::InitBodyForActor(FActorData& ActorData, uint32 ActorIn
 	float TotalVolume = 0.f;
 	const int32 ChunkCount = NvBlastAssetGetChunkCount(BlastAsset->GetLoadedAsset(), Nv::Blast::logLL);
 	for (int32 Idx = 1; Idx < FMath::Min(ChunkCount, BlastMesh->ChunkMeshVolumes.Num()); ++Idx)
-	{ 
-		TotalVolume += BlastMesh->ChunkMeshVolumes[Idx];
+	{
+		// Sum only leaf chunks so multi-depth hierarchies don't count parent + child volumes multiple times
+		if (ChunkData[Idx].firstChildIndex == ChunkData[Idx].childIndexStop)
+		{
+			TotalVolume += BlastMesh->ChunkMeshVolumes[Idx];
+		}
+	}
+	if (TotalVolume <= UE_KINDA_SMALL_NUMBER && BlastMesh->ChunkMeshVolumes.IsValidIndex(0))
+	{
+		TotalVolume = BlastMesh->ChunkMeshVolumes[0];
 	}
 	
 	bool bContainsRootChunks = false;
@@ -2786,6 +2821,10 @@ void UBlastMeshComponent::InitBodyForActor(FActorData& ActorData, uint32 ActorIn
 	if (ActorIndex == 0)
 	{
 		RootChunkMass = BodyInst->GetBodyMass();
+		if (RootChunkMass <= UE_KINDA_SMALL_NUMBER)
+		{
+			RootChunkMass = BodyInst->bOverrideMass ? BodyInst->GetMassOverride() : NewBodySetup->CalculateMass(this);
+		}
 	}
 	
 	//This is not totally right, isBoundToWorld actors shouldn't move with the component probably.
