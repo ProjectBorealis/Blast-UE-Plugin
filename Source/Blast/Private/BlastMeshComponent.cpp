@@ -263,8 +263,17 @@ bool UBlastMeshComponent::SerializeActor(NvBlastActor* actor, TArray<uint8>& Out
 {
 	const int32 Offset = OutData.Num();
 	const int32 BufferSize = NvBlastActorGetSerializationSize(actor, Nv::Blast::logLL);
+	if (BufferSize <= 0)
+	{
+		return false;
+	}
 	OutData.AddUninitialized(BufferSize);
-	return NvBlastActorSerialize(OutData.GetData() + Offset, BufferSize, actor, Nv::Blast::logLL) != 0;
+	if (NvBlastActorSerialize(OutData.GetData() + Offset, BufferSize, actor, Nv::Blast::logLL) == 0)
+	{
+		OutData.SetNum(Offset, EAllowShrinking::No);
+		return false;
+	}
+	return true;
 }
 
 NvBlastActor* UBlastMeshComponent::DeserializeActor(const TArray<uint8>& InData, int32 DataOffset)
@@ -326,6 +335,7 @@ void UBlastMeshComponent::InitBlastFamily()
 	ChunkVisibility.Empty();
 	ChunkVisibility.SetNum(ChunkCount, false);
 	bChunkVisibilityChanged = true;
+	bHasBeenFractured = false;
 	DebrisCount = 0;
 
 	InitBlastFamilyInternal(LLBlastAsset);
@@ -393,6 +403,7 @@ void UBlastMeshComponent::UninitBlastFamily()
 
 	BlastActorsBeginLive = 0;
 	BlastActorsEndLive = 0;
+	bHasBeenFractured = false;
 
 	ShowRootChunks();
 }
@@ -496,6 +507,17 @@ void UBlastMeshComponent::TickComponent(float DeltaTime, enum ELevelTick TickTyp
 				}
 			}
 		}
+
+		// CheckStillInWorld() or MoveComponent() callbacks may have destroyed the owning actor or unregistered this component
+		if (!IsValidChecked(this) || !IsRegistered())
+		{
+			return;
+		}
+	}
+
+	if (!IsRegistered())
+	{
+		return;
 	}
 
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
@@ -3480,14 +3502,7 @@ FPrimitiveSceneProxy* UBlastMeshComponent::CreateSceneProxy()
 		!bHideSkin &&
 		MeshObject)
 	{
-		// Only create a scene proxy if the bone count being used is supported, or if we don't have a skeleton (this is the case with destructibles)
-		int32 MinLODIndex = ComputeMinLOD();
-		int32 MaxBonesPerChunk = SkelMeshRenderData->GetMaxBonesPerSection(MinLODIndex);
-		int32 MaxSupportedNumBones = MeshObject->IsCPUSkinned() ? MAX_int32 : FGPUBaseSkinVertexFactory::GetMaxGPUSkinBones();
-		if (MaxBonesPerChunk <= MaxSupportedNumBones)
-		{
-			Result = ::new FBlastMeshSceneProxy(this, SkelMeshRenderData);
-		}
+		Result = ::new FBlastMeshSceneProxy(this, SkelMeshRenderData);
 	}
 
 #if !(UE_BUILD_SHIPPING || UE_BUILD_TEST)
